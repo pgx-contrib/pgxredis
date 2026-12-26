@@ -2,7 +2,10 @@ package pgxredis_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -11,6 +14,200 @@ import (
 	"github.com/pgx-contrib/pgxredis"
 	"github.com/redis/go-redis/v9"
 )
+
+type stubRedisClient struct {
+	redis.UniversalClient
+
+	mu           sync.Mutex
+	data         map[string][]byte
+	ttls         map[string]time.Duration
+	scanPatterns []string
+	unlinkCalls  [][]string
+	getErr       error
+	setErr       error
+	scanErr      error
+	unlinkErr    error
+	closed       bool
+}
+
+func newStubRedisClient() *stubRedisClient {
+	return &stubRedisClient{
+		data: make(map[string][]byte),
+		ttls: make(map[string]time.Duration),
+	}
+}
+
+func (s *stubRedisClient) Get(ctx context.Context, key string) *redis.StringCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.getErr != nil {
+		return redis.NewStringResult("", s.getErr)
+	}
+	val, ok := s.data[key]
+	if !ok {
+		return redis.NewStringResult("", redis.Nil)
+	}
+	return redis.NewStringResult(string(val), nil)
+}
+
+func (s *stubRedisClient) Set(ctx context.Context, key string, value any, expiration time.Duration) *redis.StatusCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.setErr != nil {
+		return redis.NewStatusResult("", s.setErr)
+	}
+	switch v := value.(type) {
+	case []byte:
+		cp := make([]byte, len(v))
+		copy(cp, v)
+		s.data[key] = cp
+	case string:
+		s.data[key] = []byte(v)
+	}
+	s.ttls[key] = expiration
+	return redis.NewStatusResult("OK", nil)
+}
+
+func (s *stubRedisClient) Scan(ctx context.Context, cursor uint64, match string, count int64) *redis.ScanCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.scanPatterns = append(s.scanPatterns, match)
+	if s.scanErr != nil {
+		return redis.NewScanCmdResult(nil, 0, s.scanErr)
+	}
+	keys := make([]string, 0, len(s.data))
+	for k := range s.data {
+		keys = append(keys, k)
+	}
+	return redis.NewScanCmdResult(keys, 0, nil)
+}
+
+func (s *stubRedisClient) Unlink(ctx context.Context, keys ...string) *redis.IntCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.unlinkErr != nil {
+		return redis.NewIntResult(0, s.unlinkErr)
+	}
+	cp := append([]string(nil), keys...)
+	s.unlinkCalls = append(s.unlinkCalls, cp)
+	for _, k := range keys {
+		delete(s.data, k)
+	}
+	return redis.NewIntResult(int64(len(keys)), nil)
+}
+
+func (s *stubRedisClient) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	return nil
+}
+
+var _ = Describe("QueryCacher unit tests", func() {
+	var (
+		ctx    context.Context
+		stub   *stubRedisClient
+		cacher *pgxredis.QueryCacher
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		stub = newStubRedisClient()
+		cacher = pgxredis.New(stub,
+			pgxredis.WithPrefix("app:"),
+			pgxredis.WithScanCount(50),
+			nil,
+		)
+	})
+
+	It("handles nil receiver and nil client safely", func() {
+		var nilCacher *pgxredis.QueryCacher
+		_, err := nilCacher.Get(ctx, &pgxcache.QueryKey{SQL: "SELECT 1"})
+		Expect(err).To(HaveOccurred())
+		Expect(nilCacher.Set(ctx, &pgxcache.QueryKey{SQL: "SELECT 1"}, &pgxcache.QueryItem{}, time.Minute)).To(HaveOccurred())
+		Expect(nilCacher.Reset(ctx)).To(HaveOccurred())
+		Expect(nilCacher.Close()).To(Succeed())
+
+		empty := &pgxredis.QueryCacher{}
+		_, err = empty.Get(ctx, &pgxcache.QueryKey{SQL: "SELECT 1"})
+		Expect(err).To(HaveOccurred())
+		Expect(empty.Close()).To(Succeed())
+	})
+
+	It("handles nil key and nil item gracefully", func() {
+		item, err := cacher.Get(ctx, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(item).To(BeNil())
+
+		Expect(cacher.Set(ctx, nil, &pgxcache.QueryItem{}, time.Minute)).To(Succeed())
+		Expect(cacher.Set(ctx, &pgxcache.QueryKey{SQL: "SELECT 1"}, nil, time.Minute)).To(Succeed())
+	})
+
+	It("roundtrips Set and Get with TTL", func() {
+		key := &pgxcache.QueryKey{SQL: "SELECT 1"}
+		want := &pgxcache.QueryItem{CommandTag: "SELECT 1"}
+
+		Expect(cacher.Set(ctx, key, want, 45*time.Second)).To(Succeed())
+		Expect(stub.ttls["app:"+key.String()]).To(Equal(45 * time.Second))
+
+		got, err := cacher.Get(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).NotTo(BeNil())
+		Expect(got.CommandTag).To(Equal("SELECT 1"))
+	})
+
+	It("treats wrapped redis.Nil as a cache miss", func() {
+		stub.getErr = fmt.Errorf("wrapped: %w", redis.Nil)
+		got, err := cacher.Get(ctx, &pgxcache.QueryKey{SQL: "SELECT 1"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(BeNil())
+	})
+
+	It("propagates non-Nil Get errors", func() {
+		stub.getErr = errors.New("connection refused")
+		_, err := cacher.Get(ctx, &pgxcache.QueryKey{SQL: "SELECT 1"})
+		Expect(err).To(MatchError("connection refused"))
+	})
+
+	It("Delete unlinks a single key", func() {
+		key := &pgxcache.QueryKey{SQL: "SELECT 1"}
+		Expect(cacher.Set(ctx, key, &pgxcache.QueryItem{CommandTag: "SELECT 1"}, time.Minute)).To(Succeed())
+
+		Expect(cacher.Delete(ctx, key)).To(Succeed())
+		Expect(stub.unlinkCalls).To(HaveLen(1))
+		Expect(stub.unlinkCalls[0]).To(Equal([]string{"app:" + key.String()}))
+
+		got, err := cacher.Get(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(BeNil())
+	})
+
+	It("Reset escapes glob metacharacters and uses Unlink", func() {
+		cacher = pgxredis.New(stub, pgxredis.WithPrefix(`app[1]*?\:`))
+		key := &pgxcache.QueryKey{SQL: "SELECT 1"}
+		Expect(cacher.Set(ctx, key, &pgxcache.QueryItem{CommandTag: "SELECT 1"}, time.Minute)).To(Succeed())
+
+		Expect(cacher.Reset(ctx)).To(Succeed())
+		Expect(stub.scanPatterns).To(Equal([]string{`app\[1\]\*\?\\:*`}))
+		Expect(stub.unlinkCalls).To(HaveLen(1))
+		Expect(stub.data).To(BeEmpty())
+	})
+
+	It("Close does not close caller-owned client by default", func() {
+		Expect(cacher.Close()).To(Succeed())
+		Expect(stub.closed).To(BeFalse())
+	})
+
+	It("Close closes underlying client when WithCloseClient(true) is set", func() {
+		owned := pgxredis.New(stub, pgxredis.WithCloseClient(true))
+		Expect(owned.Close()).To(Succeed())
+		Expect(stub.closed).To(BeTrue())
+	})
+})
 
 var _ = Describe("QueryCacher", func() {
 	var (
@@ -27,10 +224,11 @@ var _ = Describe("QueryCacher", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		ctx = context.Background()
-		cacher = &pgxredis.QueryCacher{
-			Client: redis.NewClient(opts),
-			Prefix: "test_pgxredis:",
-		}
+		cacher = pgxredis.New(
+			redis.NewClient(opts),
+			pgxredis.WithPrefix("test_pgxredis:"),
+			pgxredis.WithCloseClient(true),
+		)
 		Expect(cacher.Reset(ctx)).To(Succeed())
 	})
 
@@ -116,10 +314,11 @@ var _ = Describe("QueryCacher", func() {
 			opts, err := redis.ParseURL(os.Getenv("REDIS_URL"))
 			Expect(err).NotTo(HaveOccurred())
 
-			other := &pgxredis.QueryCacher{
-				Client: redis.NewClient(opts),
-				Prefix: "other_pgxredis:",
-			}
+			other := pgxredis.New(
+				redis.NewClient(opts),
+				pgxredis.WithPrefix("other_pgxredis:"),
+				pgxredis.WithCloseClient(true),
+			)
 			defer other.Close() //nolint:errcheck
 
 			key := &pgxcache.QueryKey{SQL: "SELECT 1"}

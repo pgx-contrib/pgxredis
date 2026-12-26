@@ -3,7 +3,7 @@
 [![CI](https://github.com/pgx-contrib/pgxredis/actions/workflows/ci.yml/badge.svg)](https://github.com/pgx-contrib/pgxredis/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/pgx-contrib/pgxredis)](https://github.com/pgx-contrib/pgxredis/releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/pgx-contrib/pgxredis.svg)](https://pkg.go.dev/github.com/pgx-contrib/pgxredis)
-[![Go Version](https://img.shields.io/github/go-mod/go-version/pgx-contrib/pgxredis)](go.mod)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![pgx](https://img.shields.io/badge/pgx-v5-blue)](https://github.com/jackc/pgx)
 [![Redis](https://img.shields.io/badge/redis-go--redis%2Fv9-red)](https://github.com/redis/go-redis)
 
@@ -27,21 +27,21 @@ go get github.com/pgx-contrib/pgxredis
 ### Basic
 
 ```go
-cacher := &pgxredis.QueryCacher{
-    Client: redis.NewUniversalClient(&redis.UniversalOptions{
-        Addrs: []string{"localhost:6379"},
-    }),
-    Prefix: "pgxcache:",
-}
+client := redis.NewUniversalClient(&redis.UniversalOptions{
+    Addrs: []string{"localhost:6379"},
+})
+defer client.Close()
 
-querier := &pgxcache.Querier{
-    Options: &pgxcache.QueryOptions{
-        MaxLifetime: 30 * time.Second,
-        MaxRows:     100,
-    },
-    Cacher:  cacher,
-    Querier: pool,
-}
+cacher := pgxredis.New(client,
+    pgxredis.WithPrefix("pgxcache:"),
+    pgxredis.WithScanCount(200),
+)
+
+querier := pgxcache.New(pool,
+    pgxcache.WithCacher(cacher),
+    pgxcache.WithMaxLifetime(30*time.Second),
+    pgxcache.WithMaxRows(100),
+)
 ```
 
 ### With a URL
@@ -52,19 +52,21 @@ if err != nil {
     panic(err)
 }
 
-cacher := &pgxredis.QueryCacher{
-    Client: redis.NewClient(opts),
-    Prefix: "pgxcache:",
-}
+cacher := pgxredis.New(redis.NewClient(opts),
+    pgxredis.WithPrefix("pgxcache:"),
+    pgxredis.WithCloseClient(true),
+)
+defer cacher.Close()
 ```
 
 ### With an existing client
 
+By default, `Close()` does not close the caller-provided client:
+
 ```go
-cacher := &pgxredis.QueryCacher{
-    Client: existingRedisClient,
-    Prefix: "myapp:pgxcache:",
-}
+cacher := pgxredis.New(existingRedisClient,
+    pgxredis.WithPrefix("myapp:pgxcache:"),
+)
 ```
 
 ## Development

@@ -13,45 +13,40 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-func ExampleQueryCacher() {
-	config, err := pgxpool.ParseConfig(os.Getenv("PGX_DATABASE_URL"))
+func ExampleNew() {
+	dsn := os.Getenv("PGX_DATABASE_URL")
+	if dsn == "" {
+		return
+	}
+
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		panic(err)
 	}
+	defer pool.Close()
 
-	conn, err := pgxpool.NewWithConfig(context.TODO(), config)
+	client := redis.NewUniversalClient(&redis.UniversalOptions{})
+	defer client.Close()
+
+	cacher := pgxredis.New(client,
+		pgxredis.WithPrefix("pgxcache:"),
+		pgxredis.WithScanCount(200),
+	)
+	defer cacher.Close()
+
+	querier := pgxcache.New(pool,
+		pgxcache.WithCacher(cacher),
+		pgxcache.WithMaxLifetime(30*time.Second),
+		pgxcache.WithMaxRows(100),
+	)
+
+	rows, err := querier.Query(ctx, "SELECT * FROM customer")
 	if err != nil {
 		panic(err)
 	}
-	defer conn.Close()
-
-	// Create a new cacher
-	cacher := &pgxredis.QueryCacher{
-		Client: redis.NewUniversalClient(&redis.UniversalOptions{}),
-		Prefix: "PGX_CACHE_KEY_",
-	}
-
-	// create a new querier
-	querier := &pgxcache.Querier{
-		// set the default query options, which can be overridden by the query
-		// -- @cache-max-rows 100
-		// -- @cache-ttl 30s
-		Options: &pgxcache.QueryOptions{
-			MaxLifetime: 30 * time.Second,
-			MaxRows:     1,
-		},
-		Cacher:  cacher,
-		Querier: conn,
-	}
-
-	rows, err := querier.Query(context.TODO(), "SELECT * from customer")
-	if err != nil {
-		panic(err)
-	}
-	// close the rows
 	defer rows.Close()
 
-	// Customer struct must be defined
 	type Customer struct {
 		FirstName string `db:"first_name"`
 		LastName  string `db:"last_name"`
