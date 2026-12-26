@@ -1,3 +1,5 @@
+// Package pgxredis provides a Redis [pgxcache.QueryCacher] backend powered by
+// [github.com/redis/go-redis/v9].
 package pgxredis
 
 import (
@@ -24,25 +26,37 @@ var globEscaper = strings.NewReplacer(
 	`]`, `\]`,
 )
 
-// QueryCacher implements the pgxcache.QueryCacher interface using Redis
-// via go-redis as the backend store.
+// QueryCacher implements [pgxcache.QueryCacher] backed by Redis via go-redis.
 type QueryCacher struct {
-	// Client is the redis client.
-	Client redis.UniversalClient
-	// Prefix is the prefix for the cache key.
-	Prefix string
+	client redis.UniversalClient
+	config *config
 }
 
-// Get gets a cache item from Redis. Returns (nil, nil) on a cache miss.
+// New creates a new [QueryCacher] using client and configured with opts.
+func New(client redis.UniversalClient, opts ...Option) *QueryCacher {
+	return &QueryCacher{
+		client: client,
+		config: newConfig(opts...),
+	}
+}
+
+func (r *QueryCacher) cfg() *config {
+	if r != nil && r.config != nil {
+		return r.config
+	}
+	return defaultConfig
+}
+
+// Get retrieves a cached item from Redis. Returns (nil, nil) on a cache miss.
 func (r *QueryCacher) Get(ctx context.Context, key *pgxcache.QueryKey) (*pgxcache.QueryItem, error) {
-	if r == nil || r.Client == nil {
+	if r == nil || r.client == nil {
 		return nil, errNilClient
 	}
 	if key == nil {
 		return nil, nil
 	}
 
-	data, err := r.Client.Get(ctx, r.prefix(key)).Bytes()
+	data, err := r.client.Get(ctx, r.key(key)).Bytes()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return nil, nil
@@ -51,51 +65,62 @@ func (r *QueryCacher) Get(ctx context.Context, key *pgxcache.QueryKey) (*pgxcach
 	}
 
 	item := &pgxcache.QueryItem{}
-	// unmarshal the result
-	if err := item.UnmarshalText(data); err != nil {
+	if err := item.UnmarshalBinary(data); err != nil {
 		return nil, err
 	}
 	return item, nil
 }
 
-// Set sets the given item into Redis with the provided TTL duration.
+// Set stores item in Redis under key with the provided TTL duration.
 func (r *QueryCacher) Set(ctx context.Context, key *pgxcache.QueryKey, item *pgxcache.QueryItem, lifetime time.Duration) error {
-	if r == nil || r.Client == nil {
+	if r == nil || r.client == nil {
 		return errNilClient
 	}
 	if key == nil || item == nil {
 		return nil
 	}
 
-	data, err := item.MarshalText()
+	data, err := item.MarshalBinary()
 	if err != nil {
 		return err
 	}
 
-	return r.Client.Set(ctx, r.prefix(key), data, lifetime).Err()
+	return r.client.Set(ctx, r.key(key), data, lifetime).Err()
 }
 
-// Reset resets the cache by unlinking all keys matching the configured prefix.
+// Delete removes a single cached entry from Redis using UNLINK.
+func (r *QueryCacher) Delete(ctx context.Context, key *pgxcache.QueryKey) error {
+	if r == nil || r.client == nil {
+		return errNilClient
+	}
+	if key == nil {
+		return nil
+	}
+	return r.client.Unlink(ctx, r.key(key)).Err()
+}
+
+// Reset removes all keys matching the configured prefix using SCAN + UNLINK.
 func (r *QueryCacher) Reset(ctx context.Context) error {
-	if r == nil || r.Client == nil {
+	if r == nil || r.client == nil {
 		return errNilClient
 	}
 
-	pattern := globEscaper.Replace(r.Prefix) + "*"
+	cfg := r.cfg()
+	pattern := globEscaper.Replace(cfg.prefix) + "*"
 
-	if cluster, ok := r.Client.(*redis.ClusterClient); ok {
+	if cluster, ok := r.client.(*redis.ClusterClient); ok {
 		return cluster.ForEachMaster(ctx, func(ctx context.Context, client *redis.Client) error {
-			return unlinkByPattern(ctx, client, pattern)
+			return unlinkByPattern(ctx, client, pattern, cfg.scanCount)
 		})
 	}
 
-	return unlinkByPattern(ctx, r.Client, pattern)
+	return unlinkByPattern(ctx, r.client, pattern, cfg.scanCount)
 }
 
-func unlinkByPattern(ctx context.Context, client redis.Cmdable, pattern string) error {
+func unlinkByPattern(ctx context.Context, client redis.Cmdable, pattern string, count int64) error {
 	var cursor uint64
 	for {
-		keys, next, err := client.Scan(ctx, cursor, pattern, 100).Result()
+		keys, next, err := client.Scan(ctx, cursor, pattern, count).Result()
 		if err != nil {
 			return err
 		}
@@ -112,14 +137,15 @@ func unlinkByPattern(ctx context.Context, client redis.Cmdable, pattern string) 
 	return nil
 }
 
-// Close closes the redis client.
+// Close implements [pgxcache.QueryCacher]. When [WithCloseClient] is enabled,
+// Close closes the underlying Redis client; otherwise it is a no-op.
 func (r *QueryCacher) Close() error {
-	if r == nil || r.Client == nil {
+	if r == nil || r.client == nil || !r.cfg().closeClient {
 		return nil
 	}
-	return r.Client.Close()
+	return r.client.Close()
 }
 
-func (r *QueryCacher) prefix(key *pgxcache.QueryKey) string {
-	return r.Prefix + key.String()
+func (r *QueryCacher) key(key *pgxcache.QueryKey) string {
+	return r.cfg().prefix + key.String()
 }

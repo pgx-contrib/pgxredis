@@ -27,21 +27,21 @@ go get github.com/pgx-contrib/pgxredis
 ### Basic
 
 ```go
-cacher := &pgxredis.QueryCacher{
-    Client: redis.NewUniversalClient(&redis.UniversalOptions{
-        Addrs: []string{"localhost:6379"},
-    }),
-    Prefix: "pgxcache:",
-}
+client := redis.NewUniversalClient(&redis.UniversalOptions{
+    Addrs: []string{"localhost:6379"},
+})
+defer client.Close()
 
-querier := &pgxcache.Querier{
-    Options: &pgxcache.QueryOptions{
-        MaxLifetime: 30 * time.Second,
-        MaxRows:     100,
-    },
-    Cacher:  cacher,
-    Querier: pool,
-}
+cacher := pgxredis.New(client,
+    pgxredis.WithPrefix("pgxcache:"),
+    pgxredis.WithScanCount(200),
+)
+
+querier := pgxcache.New(pool,
+    pgxcache.WithCacher(cacher),
+    pgxcache.WithMaxLifetime(30*time.Second),
+    pgxcache.WithMaxRows(100),
+)
 ```
 
 ### With a URL
@@ -52,19 +52,21 @@ if err != nil {
     panic(err)
 }
 
-cacher := &pgxredis.QueryCacher{
-    Client: redis.NewClient(opts),
-    Prefix: "pgxcache:",
-}
+cacher := pgxredis.New(redis.NewClient(opts),
+    pgxredis.WithPrefix("pgxcache:"),
+    pgxredis.WithCloseClient(true),
+)
+defer cacher.Close()
 ```
 
 ### With an existing client
 
+By default, `Close()` does not close the caller-provided client:
+
 ```go
-cacher := &pgxredis.QueryCacher{
-    Client: existingRedisClient,
-    Prefix: "myapp:pgxcache:",
-}
+cacher := pgxredis.New(existingRedisClient,
+    pgxredis.WithPrefix("myapp:pgxcache:"),
+)
 ```
 
 ## Development

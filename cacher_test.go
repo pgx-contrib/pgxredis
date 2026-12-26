@@ -117,10 +117,11 @@ var _ = Describe("QueryCacher unit tests", func() {
 	BeforeEach(func() {
 		ctx = context.Background()
 		stub = newStubRedisClient()
-		cacher = &pgxredis.QueryCacher{
-			Client: stub,
-			Prefix: "app:",
-		}
+		cacher = pgxredis.New(stub,
+			pgxredis.WithPrefix("app:"),
+			pgxredis.WithScanCount(50),
+			nil,
+		)
 	})
 
 	It("handles nil receiver and nil client safely", func() {
@@ -172,8 +173,21 @@ var _ = Describe("QueryCacher unit tests", func() {
 		Expect(err).To(MatchError("connection refused"))
 	})
 
+	It("Delete unlinks a single key", func() {
+		key := &pgxcache.QueryKey{SQL: "SELECT 1"}
+		Expect(cacher.Set(ctx, key, &pgxcache.QueryItem{CommandTag: "SELECT 1"}, time.Minute)).To(Succeed())
+
+		Expect(cacher.Delete(ctx, key)).To(Succeed())
+		Expect(stub.unlinkCalls).To(HaveLen(1))
+		Expect(stub.unlinkCalls[0]).To(Equal([]string{"app:" + key.String()}))
+
+		got, err := cacher.Get(ctx, key)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(BeNil())
+	})
+
 	It("Reset escapes glob metacharacters and uses Unlink", func() {
-		cacher.Prefix = `app[1]*?\:`
+		cacher = pgxredis.New(stub, pgxredis.WithPrefix(`app[1]*?\:`))
 		key := &pgxcache.QueryKey{SQL: "SELECT 1"}
 		Expect(cacher.Set(ctx, key, &pgxcache.QueryItem{CommandTag: "SELECT 1"}, time.Minute)).To(Succeed())
 
@@ -183,8 +197,14 @@ var _ = Describe("QueryCacher unit tests", func() {
 		Expect(stub.data).To(BeEmpty())
 	})
 
-	It("Close delegates to underlying client", func() {
+	It("Close does not close caller-owned client by default", func() {
 		Expect(cacher.Close()).To(Succeed())
+		Expect(stub.closed).To(BeFalse())
+	})
+
+	It("Close closes underlying client when WithCloseClient(true) is set", func() {
+		owned := pgxredis.New(stub, pgxredis.WithCloseClient(true))
+		Expect(owned.Close()).To(Succeed())
 		Expect(stub.closed).To(BeTrue())
 	})
 })
@@ -204,10 +224,11 @@ var _ = Describe("QueryCacher", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		ctx = context.Background()
-		cacher = &pgxredis.QueryCacher{
-			Client: redis.NewClient(opts),
-			Prefix: "test_pgxredis:",
-		}
+		cacher = pgxredis.New(
+			redis.NewClient(opts),
+			pgxredis.WithPrefix("test_pgxredis:"),
+			pgxredis.WithCloseClient(true),
+		)
 		Expect(cacher.Reset(ctx)).To(Succeed())
 	})
 
@@ -293,10 +314,11 @@ var _ = Describe("QueryCacher", func() {
 			opts, err := redis.ParseURL(os.Getenv("REDIS_URL"))
 			Expect(err).NotTo(HaveOccurred())
 
-			other := &pgxredis.QueryCacher{
-				Client: redis.NewClient(opts),
-				Prefix: "other_pgxredis:",
-			}
+			other := pgxredis.New(
+				redis.NewClient(opts),
+				pgxredis.WithPrefix("other_pgxredis:"),
+				pgxredis.WithCloseClient(true),
+			)
 			defer other.Close() //nolint:errcheck
 
 			key := &pgxcache.QueryKey{SQL: "SELECT 1"}
