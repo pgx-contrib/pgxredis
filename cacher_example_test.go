@@ -35,7 +35,7 @@ func ExampleQueryCacher() {
 	querier := &pgxcache.Querier{
 		// set the default query options, which can be overridden by the query
 		// -- @cache-max-rows 100
-		// -- @cache-ttl 30s
+		// -- @cache-max-lifetime 30s
 		Options: &pgxcache.QueryOptions{
 			MaxLifetime: 30 * time.Second,
 			MaxRows:     1,
