@@ -3,7 +3,7 @@
 [![CI](https://github.com/pgx-contrib/pgxredis/actions/workflows/ci.yml/badge.svg)](https://github.com/pgx-contrib/pgxredis/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/pgx-contrib/pgxredis)](https://github.com/pgx-contrib/pgxredis/releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/pgx-contrib/pgxredis.svg)](https://pkg.go.dev/github.com/pgx-contrib/pgxredis)
-[![Go Version](https://img.shields.io/github/go-mod/go-version/pgx-contrib/pgxredis)](go.mod)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![pgx](https://img.shields.io/badge/pgx-v5-blue)](https://github.com/jackc/pgx)
 [![Redis](https://img.shields.io/badge/redis-go--redis%2Fv9-red)](https://github.com/redis/go-redis)
 

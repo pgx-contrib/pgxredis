@@ -8,7 +8,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-var _ pgxcache.QueryCacher = &QueryCacher{}
+var _ pgxcache.QueryCacher = (*QueryCacher)(nil)
 
 // QueryCacher implements cache.QueryCacher interface to use redis as backend with
 // go-redis as the redis client library.
